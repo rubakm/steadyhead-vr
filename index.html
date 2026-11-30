@@ -66,7 +66,7 @@
 </div>
 <canvas id="gl"></canvas>
 <button id="exitBtn">✕</button>
-<div id="rot">Rotate the phone to landscape</div>
+<div id="rot">Rotate the phone to landscape<br>(turn ON Auto-rotate in Android quick settings)</div>
 
 <script>
 'use strict';
@@ -246,7 +246,7 @@ function onFused(q, tag) {
   imu.fusedSource = tag === 'generic' ? 'RelativeOrientationSensor' : 'DeviceOrientationEvent';
   imu.fusedRaw = qNorm([q[0], q[1], q[2], q[3]]); imu.lastFusedArr = performance.now(); imu.fusedN++;
 }
-function onAcc(a) { imu.acc = a; imu.accOK = true; imu.accN++; }
+function onAcc(a, tag) { if (tag === 'dm' && imu.accTag === 'generic') return; imu.accTag = tag; imu.acc = a; imu.accOK = true; imu.accN++; }
 function calibFeed(w, tMs) {
   const mag = vlen(w) * R2D, an = vlen(imu.acc);
   if (mag > S.stillThresh || (imu.accOK && Math.abs(an - G) > S.accelGate)) { calib.buf = []; return; }
@@ -259,14 +259,14 @@ function calibFeed(w, tMs) {
 function startSensors() {
   stopSensors();
   Object.assign(imu, { source: 'none', gyroTag: null, fusedTag: null, fusedSource: 'none', gyroN: 0, fusedN: 0, accN: 0,
-    t0: performance.now(), lastGyroT: null, fusedRaw: null, accOK: false, compAcc: 0, compRej: 0, err: '' });
+    t0: performance.now(), lastGyroT: null, fusedRaw: null, accOK: false, accTag: null, compAcc: 0, compRej: 0, err: '' });
   const hz = +S.sensorHz;
   try {
     if ('Gyroscope' in window && 'Accelerometer' in window) {
       const gy = new Gyroscope({ frequency: hz, referenceFrame: 'device' });
       const ac = new Accelerometer({ frequency: hz, referenceFrame: 'device' });
       gy.addEventListener('reading', () => onGyro([gy.x, gy.y, gy.z], gy.timestamp, 'generic'));
-      ac.addEventListener('reading', () => onAcc([ac.x, ac.y, ac.z]));
+      ac.addEventListener('reading', () => onAcc([ac.x, ac.y, ac.z], 'generic'));
       gy.addEventListener('error', e => { imu.err += ' Gyroscope: ' + (e.error && e.error.name); });
       ac.addEventListener('error', e => { imu.err += ' Accelerometer: ' + (e.error && e.error.name); });
       gy.start(); ac.start(); imu.sensors.push(gy, ac);
@@ -283,7 +283,7 @@ function startSensors() {
   // Fallbacks (used only if the Generic Sensor API delivers nothing)
   const dm = e => {
     const a = e.accelerationIncludingGravity, r = e.rotationRate;
-    if (imu.gyroTag !== 'generic' && a && a.x != null) onAcc([a.x, a.y, a.z]);
+    if (a && a.x != null) onAcc([a.x, a.y, a.z], 'dm');
     if (r && r.alpha != null) onGyro([r.beta * D2R, r.gamma * D2R, r.alpha * D2R], e.timeStamp, 'dm');
   };
   const dor = e => {
@@ -305,11 +305,24 @@ function detectFusedConvention() { // is the fused quaternion device->world or w
   const a1 = vangle(qRot(qConj(q), [0, 0, 1]), um), a2 = vangle(qRot(q, [0, 0, 1]), um);
   imu.fusedInvert = a2 < a1; imu.fusedConv = { a1: a1 * R2D, a2: a2 * R2D };
 }
-let screenAngleOverride = null;
+let screenAngleOverride = null, angleOffset = 0, angleCheck = '';
+function reportedAngle() { const o = screen.orientation; return (o && typeof o.angle === 'number') ? o.angle : (window.orientation || 0); }
 function screenAngle() {
   if (screenAngleOverride !== null) return screenAngleOverride * D2R;
-  const o = screen.orientation; const a = (o && typeof o.angle === 'number') ? o.angle : (window.orientation || 0);
-  return a * D2R;
+  return (reportedAngle() + angleOffset) * D2R;
+}
+// Auto-level: with the head roughly upright, the camera roll should be ~0. Pick the screen-rotation
+// correction (0/90/180/270) that makes it so — fixes phones/browsers that report the rotation differently.
+function autoScreenAngle() {
+  if (usingMouse() || screenAngleOverride !== null || !imu.accOK) return;
+  const rep0 = reportedAngle(); let best = null;
+  const res = [0, 90, 180, 270].map(off => {
+    const q = qMul(qMul(QM, est.COMP), qAxisAngle([0, 0, 1], -(rep0 + off) * D2R)), e = eulerYXZ(q);
+    const score = Math.abs(e.roll) + Math.abs(e.pitch); if (!best || score < best.score) best = { off, score, e };
+    return off + ':' + e.roll.toFixed(0) + '/' + e.pitch.toFixed(0);
+  });
+  if (best && Math.abs(best.e.pitch) < 60) angleOffset = best.off;
+  angleCheck = `reported ${rep0}° offset ${angleOffset}° [${res.join(' ')}]`;
 }
 function devQuat(m) {
   if (m === 'FUSED') return imu.fusedRaw ? (imu.fusedInvert ? qConj(imu.fusedRaw) : imu.fusedRaw) : null;
@@ -625,10 +638,10 @@ async function calibrate() {
   let t0 = null;
   await runTask(now => {
     if (t0 === null) t0 = now;
-    if (calib.done) finishTask();
+    if (calib.done && (imu.accOK || now - t0 > 5000)) finishTask();
     else if (now - t0 > 15000 && !p.warned) { p.warned = true; updateText(p.t, ['Still waiting…', 'Keep the headset completely still']); }
   });
-  detectFusedConvention(); reinitTilt(); recenterAll(); beep(1320, 0.12);
+  reinitTilt(); autoScreenAngle(); detectFusedConvention(); recenterAll(); beep(1320, 0.12);
   sess.bias_dps = bias.map(v => v * R2D);
 }
 function newSession(kind) {
@@ -639,7 +652,7 @@ function closeSession(extra = {}) {
   const r = DATA.sessions.find(s => s.session_id === sess.id);
   if (r) Object.assign(r, { gyro_source: usingMouse() ? 'mouse' : imu.source, fused_source: imu.fusedSource, fused_inverted: imu.fusedInvert ? 1 : 0,
     fused_conv_check: imu.fusedConv ? `${imu.fusedConv.a1.toFixed(1)}/${imu.fusedConv.a2.toFixed(1)}` : '', gyro_bias_dps: (sess.bias_dps || [0, 0, 0]).map(v => v.toFixed(3)).join(' '),
-    imu_rate_hz: (imu.gyroN / ((performance.now() - imu.t0) / 1000)).toFixed(1), end_iso: new Date().toISOString(), ...extra });
+    screen_angle_check: angleCheck, acc_source: imu.accTag || 'none', imu_rate_hz: (imu.gyroN / ((performance.now() - imu.t0) / 1000)).toFixed(1), end_iso: new Date().toISOString(), ...extra });
   saveData();
 }
 async function runFitts() {
@@ -738,14 +751,15 @@ async function runExplore() {
     clearScene(); scene.ring = { dirs, W: 6, D: +S.targetDist, cur: -1, hover: false };
     addPanel(dirYP(0, 30), 2.8, 1.6, ['Look down to switch tracking mode'], { w: 1024, h: 200, size: 56 });
     [['GYRO', 24], ['COMP', 8], ['FUSED', -8]].forEach(([m, y]) => addButton(dirYP(y, -32), 4.2, m, () => { curMode = m; }, { labelSize: 105 }));
-    addButton(dirYP(-24, -32), 4.2, '⟲', () => { recenterAll(); }, { labelSize: 220, color: [0.45, 0.3, 0.7, 0.95] });
-    return addHud(['…'], [0, -0.42, -2.2], 1.1, { w: 1024, h: 140, size: 50 });
+    addButton(dirYP(-24, -32), 4.2, '⟲', () => { reinitTilt(); recenterAll(); }, { labelSize: 220, color: [0.45, 0.3, 0.7, 0.95] });
+    return addHud(['…'], [0, -0.42, -2.2], 1.3, { w: 1024, h: 220, size: 44 });
   };
   const hud = mk(); let last = 0;
   await runTask(now => {
     if (now - last > 500) {
       last = now; const fps = 1000 / mean(fstats.dts.slice(-60));
-      updateText(hud.t, [`Mode ${usingMouse() ? 'MOUSE' : curMode}  |  ${fps.toFixed(0)} fps  |  IMU ${(imu.gyroN / ((now - imu.t0) / 1000)).toFixed(0)} Hz`]);
+      const e = eulerYXZ(head.q);
+      updateText(hud.t, [`Mode ${usingMouse() ? 'MOUSE' : curMode}  |  ${fps.toFixed(0)} fps  |  IMU ${(imu.gyroN / ((now - imu.t0) / 1000)).toFixed(0)} Hz  |  acc ${imu.accTag || 'none'}`, `screen ${reportedAngle()}°+${angleOffset}°  |  pitch ${e.pitch.toFixed(0)}°  roll ${e.roll.toFixed(0)}°`]);
     }
   });
 }
@@ -899,7 +913,7 @@ function setupInput() {
     if (usingMouse()) { mouse.yaw -= dx * 0.2; mouse.pitch = Math.max(-85, Math.min(85, mouse.pitch - dy * 0.2)); }
     down = [e.clientX, e.clientY];
   });
-  cv.addEventListener('pointerup', () => { if (down && !moved && !usingMouse()) { recenterAll(); beep(700, 0.06); } down = null; });
+  cv.addEventListener('pointerup', () => { if (down && !moved && !usingMouse()) { reinitTilt(); recenterAll(); beep(700, 0.06); } down = null; });
   window.addEventListener('keydown', e => {
     if (!running) return;
     const k = e.key.toLowerCase();
@@ -937,7 +951,7 @@ function boot() {
 // Debug / test hooks (used for automated testing on a PC)
 window.SH = {
   S, imu, est, mouse, scene, head, MODES, get DATA() { return DATA; }, get curMode() { return curMode; },
-  imuStep, tiltFromAcc, camQuat, recenterAll, reinitTilt, setScreenAngle: a => { screenAngleOverride = a; }, setFused: q => { imu.fusedRaw = q; }, qRot, qConj, eulerYXZ, summarize, csvFiles, setBias: b => { bias = b; },
+  imuStep, tiltFromAcc, camQuat, recenterAll, reinitTilt, setScreenAngle: a => { screenAngleOverride = a; }, autoScreenAngle, get angleOffset() { return angleOffset; }, get angleCheck() { return angleCheck; }, setFused: q => { imu.fusedRaw = q; }, qRot, qConj, eulerYXZ, summarize, csvFiles, setBias: b => { bias = b; },
   lookAt(dir) { const y0 = eulerYXZ(yawOff.MOUSE).yaw; mouse.yaw = Math.atan2(-dir[0], -dir[2]) * R2D - y0; mouse.pitch = Math.asin(Math.max(-1, Math.min(1, dir[1]))) * R2D; },
 };
 boot();
