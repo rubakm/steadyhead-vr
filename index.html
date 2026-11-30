@@ -103,6 +103,9 @@ const PARAMS = [
   ['staticSec', 'Static drift test duration', 120, 's', 'Tracking tests'],
   ['returnRotateSec', 'Return test: rotate phase', 30, 's', 'Tracking tests'],
   ['returnHoldSec', 'Return test: return + hold phase', 10, 's', 'Tracking tests'],
+  ['speedKmh', 'Reference two-wheeler speed', 40, 'km/h', 'Vehicle-safety translation'],
+  ['roadMu', 'Tyre-road friction coefficient (dry asphalt)', 0.7, '-', 'Vehicle-safety translation'],
+  ['riderReactionS', 'Nominal rider reaction time', 0.8, 's', 'Vehicle-safety translation'],
 ];
 const LS_SET = 'steadyhead_settings_v1', LS_DATA = 'steadyhead_data_v1';
 const S = { participant: 'P1', session: 'fitts' };
@@ -628,7 +631,8 @@ function blockStats(ctx, t0) {
     duration_s: dur, frames: fstats.dts.length, mean_fps: 1000 / mean(fstats.dts), fps_p5: pct(fps, 5),
     sample_age_mean_ms: mean(fstats.ages), sample_age_p95_ms: pct(fstats.ages, 95),
     imu_rate_hz: imu.gyroN / ((now - imu.t0) / 1000), fused_rate_hz: imu.fusedN / ((now - imu.t0) / 1000),
-    comp_accel_accept_pct: 100 * imu.compAcc / Math.max(1, imu.compAcc + imu.compRej)
+    comp_accel_accept_pct: 100 * imu.compAcc / Math.max(1, imu.compAcc + imu.compRej),
+    tracking_lag_est_ms: mean(fstats.ages) + mean(fstats.dts), extra_travel_m_at_ref_speed: (S.speedKmh / 3.6) * (mean(fstats.ages) + mean(fstats.dts)) / 1000
   });
 }
 async function calibrate() {
@@ -827,6 +831,20 @@ function summarize() {
   if (DATA.blocks.length) {
     L.push('', 'PERFORMANCE (per block, mean)', pad('mode', 7) + pad('fps', 7) + pad('fps p5', 8) + pad('age(ms)', 9) + pad('age p95', 9) + pad('IMU Hz', 8) + pad('fused Hz', 10) + 'accel accept %');
     for (const m of MODES) { const b = DATA.blocks.filter(x => x.mode === m); if (b.length) L.push(pad(m, 7) + pad(fmt(mean(b.map(x => x.mean_fps))), 7) + pad(fmt(mean(b.map(x => x.fps_p5))), 8) + pad(fmt(mean(b.map(x => x.sample_age_mean_ms))), 9) + pad(fmt(mean(b.map(x => x.sample_age_p95_ms))), 9) + pad(fmt(mean(b.map(x => x.imu_rate_hz))), 8) + pad(fmt(mean(b.map(x => x.fused_rate_hz))), 10) + fmt(mean(b.map(x => x.comp_accel_accept_pct)))); }
+  }
+  if (DATA.blocks.length || T.length) {
+    // Vehicle-safety translation: stopping distance d = v·t_r + v²/(2·μ·g); extra travel = v·Δt
+    const v = S.speedKmh / 3.6, tr = +S.riderReactionS, mu = +S.roadMu, dR = v * tr, dB = v * v / (2 * mu * G);
+    L.push('', `VEHICLE-SAFETY TRANSLATION (v = ${S.speedKmh} km/h = ${fmt(v, 2)} m/s, μ = ${mu}, rider reaction ${tr} s)`);
+    L.push(`stopping distance d = v·t_r + v²/(2μg) = ${fmt(dR, 2)} m reaction + ${fmt(dB, 2)} m braking = ${fmt(dR + dB, 2)} m`);
+    L.push(pad('mode', 7) + pad('lag(ms)', 9) + pad('lag→m', 8) + pad('aim MT(ms)', 12) + pad('Δaim vs best(m)', 17) + 'stop dist incl. lag (m)');
+    const rows = MODES.map(m => {
+      const b = DATA.blocks.filter(x => x.mode === m), ok = T.filter(t => t.mode === m && !t.timeout);
+      const lag = b.length ? mean(b.map(x => x.tracking_lag_est_ms ?? (x.sample_age_mean_ms + 1000 / x.mean_fps))) : NaN;
+      return { m, lag, mt: ok.length ? mean(ok.map(t => t.mt_point_ms)) : NaN };
+    }).filter(r => isFinite(r.lag) || isFinite(r.mt));
+    const best = Math.min(...rows.map(r => r.mt).filter(isFinite));
+    for (const r of rows) L.push(pad(r.m, 7) + pad(fmt(r.lag, 1), 9) + pad(fmt(v * r.lag / 1000, 3), 8) + pad(fmt(r.mt, 0), 12) + pad(fmt(v * (r.mt - best) / 1000, 2), 17) + fmt(dR + dB + v * (r.lag || 0) / 1000, 2));
   }
   const st = DATA.tests.filter(t => t.test === 'static');
   if (st.length) {
