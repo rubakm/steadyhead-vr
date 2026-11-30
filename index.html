@@ -1,0 +1,946 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#0b1020">
+<title>SteadyHead VR</title>
+<style>
+  html,body{margin:0;height:100%;background:#0b1020;color:#e8ecf4;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+  #gl{position:fixed;inset:0;width:100vw;height:100vh;display:none;touch-action:none}
+  #menu{max-width:780px;margin:0 auto;padding:14px 14px 70px}
+  h1{font-size:22px;margin:6px 0 2px}
+  .sub{color:#9aa6bd;font-size:13px;margin-bottom:10px;line-height:1.4}
+  fieldset{border:1px solid #2a3552;border-radius:10px;margin:12px 0;padding:8px 12px}
+  legend{color:#7fb2ff;font-weight:600;font-size:14px;padding:0 6px}
+  label{display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:14px;margin:6px 0}
+  label span.u{color:#7d89a3;font-size:12px;margin-left:4px}
+  input,select{background:#121a30;color:#e8ecf4;border:1px solid #2a3552;border-radius:6px;padding:6px 8px;font-size:14px;width:140px}
+  .row{display:flex;flex-wrap:wrap;gap:8px;margin-top:8px}
+  button{background:#1f6feb;color:#fff;border:0;border-radius:8px;padding:11px 14px;font-size:15px;font-weight:600}
+  button.sec{background:#26324f}
+  button.warn{background:#7a2633}
+  #enterBtn{width:100%;font-size:18px;padding:16px;margin-top:8px}
+  pre{background:#0f1629;border:1px solid #2a3552;border-radius:8px;padding:10px;font-size:11.5px;overflow:auto;white-space:pre;line-height:1.35}
+  #exitBtn{position:fixed;top:4px;left:50%;transform:translateX(-50%);z-index:5;display:none;background:rgba(60,60,90,.45);padding:3px 12px;font-size:14px}
+  #rot{position:fixed;inset:0;display:none;align-items:center;justify-content:center;background:#000d;font-size:20px;z-index:6;text-align:center;padding:20px}
+  .note{font-size:12px;color:#9aa6bd;line-height:1.4}
+  .bad{color:#ff8a8a}
+  .ok{color:#8affb0}
+  details summary{cursor:pointer;color:#7fb2ff;font-size:14px;margin:6px 0}
+</style>
+</head>
+<body>
+<div id="menu">
+  <h1>SteadyHead VR</h1>
+  <div class="sub">Phone-VR head tracking: gyro-only vs complementary filter vs Android built-in fusion, evaluated with a head-gaze (dwell) Fitts' law task. For Procus-style phone headsets.</div>
+  <div id="envStatus" class="note"></div>
+  <fieldset><legend>Session</legend>
+    <label>Participant ID <input id="participant" autocomplete="off"></label>
+    <label>Session type
+      <select id="session">
+        <option value="fitts">Fitts study (3 tracking modes)</option>
+        <option value="static">Static drift test</option>
+        <option value="return">Return-to-start test</option>
+        <option value="explore">Free explore / demo</option>
+        <option value="align">Stereo alignment (lens separation)</option>
+      </select>
+    </label>
+    <div id="orderInfo" class="note"></div>
+    <button id="enterBtn">Enter VR</button>
+  </fieldset>
+  <details><summary>Parameters</summary>
+    <div id="params"></div>
+    <div class="row"><button class="sec" id="resetBtn">Reset parameters to defaults</button></div>
+  </details>
+  <fieldset><legend>Results (stored on this phone)</legend>
+    <pre id="summary">No data yet.</pre>
+    <div class="row">
+      <button id="shareBtn">Share CSVs</button>
+      <button class="sec" id="dlBtn">Download CSVs</button>
+      <button class="sec" id="copyBtn">Copy summary</button>
+      <button class="warn" id="clearBtn">Clear all data</button>
+    </div>
+  </fieldset>
+  <div class="note">PC preview: no sensors → drag with the mouse to look, R = recenter, M = mono/stereo view, 1/2/3 = mode (explore), Esc = exit.</div>
+</div>
+<canvas id="gl"></canvas>
+<button id="exitBtn">✕</button>
+<div id="rot">Rotate the phone to landscape</div>
+
+<script>
+'use strict';
+/* =====================================================================
+   SteadyHead VR — single-file WebGL phone-VR app
+   Sections: 1 Parameters · 2 Math · 3 Sensors & estimators · 4 WebGL
+             5 Text · 6 Scene & rendering · 7 Gaze interaction
+             8 Sessions · 9 Logging & analysis · 10 Menu & boot
+   ===================================================================== */
+const D2R = Math.PI / 180, R2D = 180 / Math.PI, G = 9.80665;
+const MODES = ['GYRO', 'COMP', 'FUSED'];
+
+/* ---------------- 1. Parameters ---------------- */
+const PARAMS = [
+  // key, label, default, unit, group
+  ['ipdMm', 'Virtual camera separation (IPD)', 63, 'mm', 'Display & stereo'],
+  ['lensSepMm', 'Image (lens-centre) separation on screen', 63, 'mm', 'Display & stereo'],
+  ['screenWidthMm', 'Phone screen width in landscape', 148.9, 'mm', 'Display & stereo'],
+  ['fovV', 'Vertical field of view per eye', 80, 'deg', 'Display & stereo'],
+  ['renderScale', 'Max render pixel ratio', 1.5, 'x', 'Display & stereo'],
+  ['sensorHz', 'Requested IMU sampling rate', 60, 'Hz', 'Tracking'],
+  ['alpha', 'Complementary filter alpha', 0.98, '-', 'Tracking'],
+  ['accelGate', 'Accelerometer gate | |a| - g |', 1.0, 'm/s²', 'Tracking'],
+  ['stillThresh', 'Stillness threshold for gyro-bias calibration', 3.0, 'deg/s', 'Tracking'],
+  ['stillSec', 'Stillness window for gyro-bias calibration', 2.0, 's', 'Tracking'],
+  ['dwellMs', 'Target dwell time', 600, 'ms', 'Fitts task'],
+  ['buttonDwellMs', 'Menu button dwell time', 1200, 'ms', 'Fitts task'],
+  ['timeoutMs', 'Trial timeout', 8000, 'ms', 'Fitts task'],
+  ['targetDist', 'Target distance', 2.0, 'm', 'Fitts task'],
+  ['nTargets', 'Targets per ring (odd number)', 9, '-', 'Fitts task'],
+  ['ampsDeg', 'Amplitudes A (comma list)', '20,40', 'deg', 'Fitts task'],
+  ['widthsDeg', 'Target widths W (comma list)', '3,6', 'deg', 'Fitts task'],
+  ['practice', 'Practice ring per block (1 = yes, 0 = no)', 1, '-', 'Fitts task'],
+  ['staticSec', 'Static drift test duration', 120, 's', 'Tracking tests'],
+  ['returnRotateSec', 'Return test: rotate phase', 30, 's', 'Tracking tests'],
+  ['returnHoldSec', 'Return test: return + hold phase', 10, 's', 'Tracking tests'],
+];
+const LS_SET = 'steadyhead_settings_v1', LS_DATA = 'steadyhead_data_v1';
+const S = { participant: 'P1', session: 'fitts' };
+function loadSettings() {
+  for (const p of PARAMS) S[p[0]] = p[2];
+  try { Object.assign(S, JSON.parse(localStorage.getItem(LS_SET) || '{}')); } catch (e) {}
+}
+function saveSettings() { try { localStorage.setItem(LS_SET, JSON.stringify(S)); } catch (e) {} }
+function parseList(s) { return String(s).split(',').map(Number).filter(v => isFinite(v) && v > 0); }
+
+/* ---------------- 2. Math (quaternions [x,y,z,w], column-major mat4) ---------------- */
+const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+const vlen = a => Math.hypot(a[0], a[1], a[2]);
+const vnorm = a => { const n = vlen(a) || 1; return [a[0] / n, a[1] / n, a[2] / n]; };
+const vangle = (a, b) => Math.atan2(vlen(cross(a, b)), dot(a, b)); // radians, robust
+function qMul(a, b) {
+  const [ax, ay, az, aw] = a, [bx, by, bz, bw] = b;
+  return [aw * bx + ax * bw + ay * bz - az * by,
+          aw * by - ax * bz + ay * bw + az * bx,
+          aw * bz + ax * by - ay * bx + az * bw,
+          aw * bw - ax * bx - ay * by - az * bz];
+}
+const qConj = q => [-q[0], -q[1], -q[2], q[3]];
+function qNorm(q) { const n = Math.hypot(q[0], q[1], q[2], q[3]) || 1; return [q[0] / n, q[1] / n, q[2] / n, q[3] / n]; }
+function qAxisAngle(axis, ang) {
+  const n = vlen(axis); if (n < 1e-12) return [0, 0, 0, 1];
+  const s = Math.sin(ang / 2) / n; return [axis[0] * s, axis[1] * s, axis[2] * s, Math.cos(ang / 2)];
+}
+function qRot(q, v) { const r = qMul(qMul(q, [v[0], v[1], v[2], 0]), qConj(q)); return [r[0], r[1], r[2]]; }
+function qAngleBetween(a, b) { const d = Math.abs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]); return 2 * Math.acos(Math.min(1, d)); }
+// Euler YXZ (yaw about +Y, pitch about +X, roll about +Z), degrees — same convention as three.js 'YXZ'
+function eulerYXZ(q) {
+  const [x, y, z, w] = q;
+  const m13 = 2 * (x * z + w * y), m23 = 2 * (y * z - w * x), m33 = 1 - 2 * (x * x + y * y);
+  const m21 = 2 * (x * y + w * z), m22 = 1 - 2 * (x * x + z * z), m31 = 2 * (x * z - w * y), m11 = 1 - 2 * (y * y + z * z);
+  const pitch = Math.asin(-Math.max(-1, Math.min(1, m23)));
+  let yaw, roll;
+  if (Math.abs(m23) < 0.9999999) { yaw = Math.atan2(m13, m33); roll = Math.atan2(m21, m22); }
+  else { yaw = Math.atan2(-m31, m11); roll = 0; }
+  return { yaw: yaw * R2D, pitch: pitch * R2D, roll: roll * R2D };
+}
+function dirYP(yawDeg, pitchDeg) { // world direction, yaw + = left, pitch + = up, forward = -Z
+  const y = yawDeg * D2R, p = pitchDeg * D2R;
+  return [-Math.cos(p) * Math.sin(y), Math.sin(p), -Math.cos(p) * Math.cos(y)];
+}
+function m4Mul(a, b) {
+  const o = new Float32Array(16);
+  for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++) {
+    let s = 0; for (let k = 0; k < 4; k++) s += a[k * 4 + r] * b[c * 4 + k]; o[c * 4 + r] = s;
+  }
+  return o;
+}
+function m4QuatPos(q, p) {
+  const [x, y, z, w] = q, xx = x * x, yy = y * y, zz = z * z, xy = x * y, xz = x * z, yz = y * z, wx = w * x, wy = w * y, wz = w * z;
+  return new Float32Array([1 - 2 * (yy + zz), 2 * (xy + wz), 2 * (xz - wy), 0,
+                           2 * (xy - wz), 1 - 2 * (xx + zz), 2 * (yz + wx), 0,
+                           2 * (xz + wy), 2 * (yz - wx), 1 - 2 * (xx + yy), 0,
+                           p[0], p[1], p[2], 1]);
+}
+const m4T = (x, y, z) => new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, x, y, z, 1]);
+const m4S = (x, y, z) => new Float32Array([x, 0, 0, 0, 0, y, 0, 0, 0, 0, z, 0, 0, 0, 0, 1]);
+const M4I = m4T(0, 0, 0);
+function m4Frustum(l, r, b, t, n, f) {
+  return new Float32Array([2 * n / (r - l), 0, 0, 0, 0, 2 * n / (t - b), 0, 0,
+    (r + l) / (r - l), (t + b) / (t - b), -(f + n) / (f - n), -1, 0, 0, -2 * f * n / (f - n), 0]);
+}
+// Model matrix for a quad/disc at `dist` along unit `dir`, facing the origin, upright
+function m4Billboard(dir, dist, sx, sy) {
+  const z = [-dir[0], -dir[1], -dir[2]];
+  let x = cross([0, 1, 0], z); if (vlen(x) < 1e-6) x = [1, 0, 0]; x = vnorm(x);
+  const y = cross(z, x);
+  return new Float32Array([x[0] * sx, x[1] * sx, x[2] * sx, 0, y[0] * sy, y[1] * sy, y[2] * sy, 0,
+    z[0], z[1], z[2], 0, dir[0] * dist, dir[1] * dist, dir[2] * dist, 1]);
+}
+function linreg(x, y) {
+  const n = x.length; if (n < 2) return { a: NaN, b: NaN, r2: NaN, sd: NaN };
+  const mx = x.reduce((s, v) => s + v, 0) / n, my = y.reduce((s, v) => s + v, 0) / n;
+  let sxx = 0, sxy = 0, syy = 0;
+  for (let i = 0; i < n; i++) { sxx += (x[i] - mx) ** 2; sxy += (x[i] - mx) * (y[i] - my); syy += (y[i] - my) ** 2; }
+  const b = sxx ? sxy / sxx : 0, a = my - b * mx;
+  let ss = 0; for (let i = 0; i < n; i++) ss += (y[i] - a - b * x[i]) ** 2;
+  return { a, b, r2: syy ? 1 - ss / syy : NaN, sd: Math.sqrt(ss / Math.max(1, n - 2)) };
+}
+const mean = a => a.length ? a.reduce((s, v) => s + v, 0) / a.length : NaN;
+const pct = (a, p) => { if (!a.length) return NaN; const s = [...a].sort((u, v) => u - v); return s[Math.min(s.length - 1, Math.max(0, Math.round(p / 100 * (s.length - 1))))]; };
+function unwrapper() { let last = null, off = 0; return a => { if (last !== null) { const d = a - last; if (d > 180) off -= 360; else if (d < -180) off += 360; } last = a; return a + off; }; }
+function shuffle(a) { const b = [...a]; for (let i = b.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [b[i], b[j]] = [b[j], b[i]]; } return b; }
+
+/* ---------------- 3. Sensors & orientation estimators ----------------
+   Frames: device D (x right, y top, z out of screen, portrait), world W (z up, gravity-referenced),
+   render R (y up, -z forward). Every estimator outputs q_DW (device -> world).
+   Camera: q_cam = q_yaw · Q_M · q_DW · Rz(-screenAngle),  Q_M = Rx(-90°) maps W(z-up) to R(y-up). */
+const imu = {
+  source: 'none', gyroTag: null, fusedTag: null, fusedSource: 'none', gyroN: 0, fusedN: 0, accN: 0, t0: 0,
+  lastGyroT: null, lastGyroArr: 0, lastFusedArr: 0, acc: [0, 0, G], accOK: false, gyro: [0, 0, 0],
+  fusedRaw: null, fusedInvert: false, fusedConv: null, compAcc: 0, compRej: 0, err: '', sensors: [], listeners: []
+};
+const est = { GYRO: [0, 0, 0, 1], COMP: [0, 0, 0, 1] };
+const yawOff = { GYRO: [0, 0, 0, 1], COMP: [0, 0, 0, 1], FUSED: [0, 0, 0, 1], MOUSE: [0, 0, 0, 1] };
+let bias = [0, 0, 0];
+const calib = { active: false, done: false, buf: [] };
+const mouse = { yaw: 0, pitch: 0 };
+const QM = qAxisAngle([1, 0, 0], -Math.PI / 2);
+
+function tiltFromAcc(a) { // q_DW whose world-up matches measured up; yaw arbitrary
+  const u = vnorm(a), z = [0, 0, 1], ax = cross(u, z);
+  if (vlen(ax) < 1e-9) return dot(u, z) > 0 ? [0, 0, 0, 1] : qAxisAngle([1, 0, 0], Math.PI);
+  return qAxisAngle(ax, vangle(u, z));
+}
+// One IMU step: gyro integration (GYRO) and quaternion complementary filter (COMP)
+function imuStep(w, dt) {
+  const wc = [w[0] - bias[0], w[1] - bias[1], w[2] - bias[2]];
+  const th = vlen(wc) * dt;
+  const dq = th > 1e-12 ? qAxisAngle(wc, th) : [0, 0, 0, 1];   // exp map of body rate
+  est.GYRO = qNorm(qMul(est.GYRO, dq));                          // q <- q ⊗ Δq
+  let q = qNorm(qMul(est.COMP, dq));                             // gyro prediction
+  if (imu.accOK) {
+    const an = vlen(imu.acc);
+    if (Math.abs(an - G) < +S.accelGate) {                      // reject samples with linear acceleration
+      const um = [imu.acc[0] / an, imu.acc[1] / an, imu.acc[2] / an]; // measured up (device frame)
+      const up = qRot(qConj(q), [0, 0, 1]);                      // predicted up (device frame)
+      const ax = cross(um, up), ang = vangle(um, up);
+      if (ang > 1e-7) q = qNorm(qMul(q, qAxisAngle(ax, (1 - S.alpha) * ang))); // move (1-α) of the way
+      imu.compAcc++;
+    } else imu.compRej++;
+  }
+  est.COMP = q;
+}
+
+function onGyro(w, tMs, tag) {
+  const now = performance.now();
+  if (tag !== imu.gyroTag) { if (imu.gyroTag === 'generic' && tag === 'dm') return; imu.gyroTag = tag; imu.lastGyroT = null; }
+  imu.source = tag === 'generic' ? 'GenericSensor' : 'DeviceMotion';
+  if (imu.lastGyroT !== null) { const dt = (tMs - imu.lastGyroT) / 1000; if (dt > 0 && dt < 0.1) imuStep(w, dt); }
+  imu.lastGyroT = tMs; imu.lastGyroArr = now; imu.gyroN++; imu.gyro = w;
+  if (calib.active) calibFeed(w, tMs);
+}
+function onFused(q, tag) {
+  if (tag !== imu.fusedTag) { if (imu.fusedTag === 'generic' && tag === 'do') return; imu.fusedTag = tag; }
+  imu.fusedSource = tag === 'generic' ? 'RelativeOrientationSensor' : 'DeviceOrientationEvent';
+  imu.fusedRaw = qNorm([q[0], q[1], q[2], q[3]]); imu.lastFusedArr = performance.now(); imu.fusedN++;
+}
+function onAcc(a) { imu.acc = a; imu.accOK = true; imu.accN++; }
+function calibFeed(w, tMs) {
+  const mag = vlen(w) * R2D, an = vlen(imu.acc);
+  if (mag > S.stillThresh || (imu.accOK && Math.abs(an - G) > S.accelGate)) { calib.buf = []; return; }
+  calib.buf.push([w, tMs]);
+  if (tMs - calib.buf[0][1] >= S.stillSec * 1000 && calib.buf.length >= 10) {
+    const b = [0, 0, 0]; for (const [v] of calib.buf) { b[0] += v[0]; b[1] += v[1]; b[2] += v[2]; }
+    bias = b.map(v => v / calib.buf.length); calib.active = false; calib.done = true;
+  }
+}
+function startSensors() {
+  stopSensors();
+  Object.assign(imu, { source: 'none', gyroTag: null, fusedTag: null, fusedSource: 'none', gyroN: 0, fusedN: 0, accN: 0,
+    t0: performance.now(), lastGyroT: null, fusedRaw: null, accOK: false, compAcc: 0, compRej: 0, err: '' });
+  const hz = +S.sensorHz;
+  try {
+    if ('Gyroscope' in window && 'Accelerometer' in window) {
+      const gy = new Gyroscope({ frequency: hz, referenceFrame: 'device' });
+      const ac = new Accelerometer({ frequency: hz, referenceFrame: 'device' });
+      gy.addEventListener('reading', () => onGyro([gy.x, gy.y, gy.z], gy.timestamp, 'generic'));
+      ac.addEventListener('reading', () => onAcc([ac.x, ac.y, ac.z]));
+      gy.addEventListener('error', e => { imu.err += ' Gyroscope: ' + (e.error && e.error.name); });
+      ac.addEventListener('error', e => { imu.err += ' Accelerometer: ' + (e.error && e.error.name); });
+      gy.start(); ac.start(); imu.sensors.push(gy, ac);
+    }
+  } catch (e) { imu.err += ' GenericSensor: ' + e.message; }
+  try {
+    if ('RelativeOrientationSensor' in window) {
+      const ro = new RelativeOrientationSensor({ frequency: hz, referenceFrame: 'device' });
+      ro.addEventListener('reading', () => onFused(ro.quaternion, 'generic'));
+      ro.addEventListener('error', e => { imu.err += ' RelOrientation: ' + (e.error && e.error.name); });
+      ro.start(); imu.sensors.push(ro);
+    }
+  } catch (e) { imu.err += ' RelOrientation: ' + e.message; }
+  // Fallbacks (used only if the Generic Sensor API delivers nothing)
+  const dm = e => {
+    const a = e.accelerationIncludingGravity, r = e.rotationRate;
+    if (imu.gyroTag !== 'generic' && a && a.x != null) onAcc([a.x, a.y, a.z]);
+    if (r && r.alpha != null) onGyro([r.beta * D2R, r.gamma * D2R, r.alpha * D2R], e.timeStamp, 'dm');
+  };
+  const dor = e => {
+    if (e.alpha == null) return;
+    const q = qMul(qMul(qAxisAngle([0, 0, 1], e.alpha * D2R), qAxisAngle([1, 0, 0], e.beta * D2R)), qAxisAngle([0, 1, 0], e.gamma * D2R));
+    onFused(q, 'do');
+  };
+  window.addEventListener('devicemotion', dm); window.addEventListener('deviceorientation', dor);
+  imu.listeners = [['devicemotion', dm], ['deviceorientation', dor]];
+}
+function stopSensors() {
+  for (const s of imu.sensors) { try { s.stop(); } catch (e) {} }
+  for (const [n, f] of imu.listeners) window.removeEventListener(n, f);
+  imu.sensors = []; imu.listeners = [];
+}
+function detectFusedConvention() { // is the fused quaternion device->world or world->device? pick the one matching gravity
+  if (!imu.fusedRaw || !imu.accOK) return;
+  const um = vnorm(imu.acc), q = imu.fusedRaw;
+  const a1 = vangle(qRot(qConj(q), [0, 0, 1]), um), a2 = vangle(qRot(q, [0, 0, 1]), um);
+  imu.fusedInvert = a2 < a1; imu.fusedConv = { a1: a1 * R2D, a2: a2 * R2D };
+}
+let screenAngleOverride = null;
+function screenAngle() {
+  if (screenAngleOverride !== null) return screenAngleOverride * D2R;
+  const o = screen.orientation; const a = (o && typeof o.angle === 'number') ? o.angle : (window.orientation || 0);
+  return a * D2R;
+}
+function devQuat(m) {
+  if (m === 'FUSED') return imu.fusedRaw ? (imu.fusedInvert ? qConj(imu.fusedRaw) : imu.fusedRaw) : null;
+  return est[m];
+}
+function rawCamQuat(m) {
+  if (m === 'MOUSE') return qMul(qAxisAngle([0, 1, 0], mouse.yaw * D2R), qAxisAngle([1, 0, 0], mouse.pitch * D2R));
+  const qd = devQuat(m); if (!qd) return null;
+  return qMul(qMul(QM, qd), qAxisAngle([0, 0, 1], -screenAngle()));
+}
+function camQuat(m) { const r = rawCamQuat(m); return r ? qNorm(qMul(yawOff[m], r)) : null; }
+function recenter(m) { const r = rawCamQuat(m); if (r) yawOff[m] = qAxisAngle([0, 1, 0], -eulerYXZ(r).yaw * D2R); }
+function recenterAll() { for (const m of [...MODES, 'MOUSE']) recenter(m); }
+function reinitTilt() { if (!imu.accOK) return; const q = tiltFromAcc(imu.acc); est.GYRO = q.slice(); est.COMP = q.slice(); }
+let curMode = 'COMP';
+function usingMouse() { return imu.source === 'mouse'; }
+function activeCamQuat() {
+  if (usingMouse()) return camQuat('MOUSE');
+  return camQuat(curMode) || camQuat('COMP');
+}
+function sampleAge(now) {
+  if (usingMouse()) return 0;
+  return now - (curMode === 'FUSED' && imu.fusedRaw ? imu.lastFusedArr : imu.lastGyroArr);
+}
+
+/* ---------------- 4. WebGL ---------------- */
+const cv = document.getElementById('gl');
+const gl = cv.getContext('webgl', { antialias: true, alpha: false, preserveDrawingBuffer: true });
+function shader(type, src) { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+function program(vs, fs) {
+  const p = gl.createProgram(); gl.attachShader(p, shader(gl.VERTEX_SHADER, vs)); gl.attachShader(p, shader(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+  const o = { p, a: {}, u: {} };
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_ATTRIBUTES); i++) { const n = gl.getActiveAttrib(p, i).name; o.a[n] = gl.getAttribLocation(p, n); }
+  for (let i = 0; i < gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i++) { const n = gl.getActiveUniform(p, i).name; o.u[n] = gl.getUniformLocation(p, n); }
+  return o;
+}
+let PC, PT, MESH = {}, arcBuf;
+function initGL() {
+  PC = program(
+    'attribute vec3 aPos; uniform mat4 uMVP; uniform mat4 uM; uniform float uFade; varying float vA;' +
+    'void main(){ vec4 w=uM*vec4(aPos,1.0); vA = uFade>0.5 ? 1.0-smoothstep(5.0,18.0,length(w.xz)) : 1.0; gl_Position=uMVP*vec4(aPos,1.0); }',
+    'precision mediump float; uniform vec4 uColor; varying float vA; void main(){ gl_FragColor=vec4(uColor.rgb,uColor.a*vA); }');
+  PT = program(
+    'attribute vec3 aPos; attribute vec2 aUV; uniform mat4 uMVP; varying vec2 vUV; void main(){ vUV=aUV; gl_Position=uMVP*vec4(aPos,1.0); }',
+    'precision mediump float; uniform sampler2D uTex; uniform float uAlpha; varying vec2 vUV; void main(){ vec4 c=texture2D(uTex,vUV); gl_FragColor=vec4(c.rgb,c.a*uAlpha); }');
+  const disc = [0, 0, 0]; for (let i = 0; i <= 64; i++) { const a = i / 64 * 2 * Math.PI; disc.push(Math.cos(a), Math.sin(a), 0); }
+  MESH.disc = mesh(disc, gl.TRIANGLE_FAN);
+  MESH.ring = mesh(annulus(0.86, 1, 0, 1), gl.TRIANGLE_STRIP);
+  MESH.ringThin = mesh(annulus(0.70, 1, 0, 1), gl.TRIANGLE_STRIP);
+  MESH.quad = mesh([-0.5, -0.5, 0, 0.5, -0.5, 0, -0.5, 0.5, 0, 0.5, 0.5, 0], gl.TRIANGLE_STRIP, [0, 1, 1, 1, 0, 0, 1, 0]);
+  const sky = [], R = 60;
+  for (let lat = -75; lat <= 75; lat += 15) { if (lat === 0) continue; for (let i = 0; i < 72; i++) { const p1 = dirYP(i * 5, lat), p2 = dirYP((i + 1) * 5, lat); sky.push(...p1.map(v => v * R), ...p2.map(v => v * R)); } }
+  for (let lon = 0; lon < 360; lon += 15) for (let lat = -75; lat < 75; lat += 5) { const p1 = dirYP(lon, lat), p2 = dirYP(lon, lat + 5); sky.push(...p1.map(v => v * R), ...p2.map(v => v * R)); }
+  MESH.sky = mesh(sky, gl.LINES);
+  const hor = []; for (const dp of [-0.12, 0, 0.12]) for (let i = 0; i < 180; i++) { const p1 = dirYP(i * 2, dp), p2 = dirYP((i + 1) * 2, dp); hor.push(...p1.map(v => v * R), ...p2.map(v => v * R)); }
+  MESH.horizon = mesh(hor, gl.LINES);
+  const fl = [], y0 = -1.6; for (let i = -20; i <= 20; i++) fl.push(i, y0, -20, i, y0, 20, -20, y0, i, 20, y0, i);
+  MESH.floor = mesh(fl, gl.LINES);
+  MESH.cross = mesh([-1, 0, 0, 1, 0, 0, 0, -1, 0, 0, 1, 0, -0.08, -0.08, 0, 0.08, 0.08, 0, -0.08, 0.08, 0, 0.08, -0.08, 0], gl.LINES);
+  arcBuf = gl.createBuffer();
+  gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+}
+function annulus(r0, r1, a0, frac) {
+  const v = [], n = Math.max(2, Math.round(64 * frac));
+  for (let i = 0; i <= n; i++) { const a = Math.PI / 2 - (a0 + frac * i / n) * 2 * Math.PI; v.push(r0 * Math.cos(a), r0 * Math.sin(a), 0, r1 * Math.cos(a), r1 * Math.sin(a), 0); }
+  return v;
+}
+function mesh(pos, mode, uv) {
+  const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(pos), gl.STATIC_DRAW);
+  let ub = null; if (uv) { ub = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, ub); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(uv), gl.STATIC_DRAW); }
+  return { b, ub, n: pos.length / 3, mode };
+}
+function drawColor(m, M, color, PV, fade) {
+  gl.useProgram(PC.p);
+  gl.uniformMatrix4fv(PC.u.uMVP, false, m4Mul(PV, M)); gl.uniformMatrix4fv(PC.u.uM, false, M);
+  gl.uniform4fv(PC.u.uColor, color); gl.uniform1f(PC.u.uFade, fade ? 1 : 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, m.b); gl.enableVertexAttribArray(PC.a.aPos); gl.vertexAttribPointer(PC.a.aPos, 3, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(m.mode, 0, m.n);
+}
+function drawTex(tex, M, PV, alpha = 1) {
+  gl.useProgram(PT.p);
+  gl.uniformMatrix4fv(PT.u.uMVP, false, m4Mul(PV, M)); gl.uniform1f(PT.u.uAlpha, alpha);
+  gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(PT.u.uTex, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, MESH.quad.b); gl.enableVertexAttribArray(PT.a.aPos); gl.vertexAttribPointer(PT.a.aPos, 3, gl.FLOAT, false, 0, 0);
+  gl.bindBuffer(gl.ARRAY_BUFFER, MESH.quad.ub); gl.enableVertexAttribArray(PT.a.aUV); gl.vertexAttribPointer(PT.a.aUV, 2, gl.FLOAT, false, 0, 0);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  gl.disableVertexAttribArray(PT.a.aUV);
+}
+
+/* ---------------- 5. Text textures (Canvas2D -> WebGL texture) ---------------- */
+function makeText(lines, opts = {}) {
+  const o = Object.assign({ w: 1024, h: 512, size: 52, bg: 'rgba(14,22,44,0.92)', color: '#e8ecf4' }, opts);
+  const c = document.createElement('canvas'); c.width = o.w; c.height = o.h;
+  const t = { c, ctx: c.getContext('2d'), tex: gl.createTexture(), aspect: o.w / o.h, o };
+  updateText(t, lines); return t;
+}
+function updateText(t, lines) {
+  const { c, ctx, o } = t, w = c.width, h = c.height;
+  ctx.clearRect(0, 0, w, h);
+  if (o.bg) {
+    const r = 36; ctx.beginPath(); ctx.moveTo(r, 4); ctx.arcTo(w - 4, 4, w - 4, h - 4, r); ctx.arcTo(w - 4, h - 4, 4, h - 4, r); ctx.arcTo(4, h - 4, 4, 4, r); ctx.arcTo(4, 4, w - 4, 4, r); ctx.closePath();
+    ctx.fillStyle = o.bg; ctx.fill(); ctx.lineWidth = 5; ctx.strokeStyle = o.border || 'rgba(127,178,255,0.7)'; ctx.stroke();
+  }
+  const items = lines.filter(l => l !== '' && l != null).map(l => typeof l === 'string' ? { t: l } : l);
+  const sizes = items.map(it => it.size || o.size), lh = sizes.map(s => s * 1.32);
+  let y = (h - lh.reduce((a, b) => a + b, 0)) / 2;
+  items.forEach((it, i) => {
+    ctx.font = `${it.bold ? 700 : 500} ${sizes[i]}px system-ui, -apple-system, Roboto, sans-serif`;
+    ctx.fillStyle = it.color || o.color; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(it.t, w / 2, y + lh[i] / 2, w - 48); y += lh[i];
+  });
+  gl.bindTexture(gl.TEXTURE_2D, t.tex); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, c);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+}
+
+/* ---------------- 6. Scene & rendering ---------------- */
+const scene = { ring: null, buttons: [], panels: [], hud: [], cross: false };
+const head = { q: [0, 0, 0, 1], f: [0, 0, -1] };
+const ui = { mono: false, btnProgress: 0, ringProgress: 0 };
+function clearScene() {
+  for (const p of [...scene.panels, ...scene.hud]) gl.deleteTexture(p.t.tex);
+  for (const b of scene.buttons) if (b.t) gl.deleteTexture(b.t.tex);
+  scene.ring = null; scene.buttons = []; scene.panels = []; scene.hud = []; scene.cross = false; gaze.btn = null;
+}
+function addPanel(dir, dist, width, lines, opts) { const p = { dir, dist, w: width, t: makeText(lines, opts) }; scene.panels.push(p); return p; }
+function addHud(lines, local, width = 1.6, opts) { const p = { local, w: width, t: makeText(lines, opts) }; scene.hud.push(p); return p; }
+function addButton(dir, radDeg, label, onSelect, opts = {}) {
+  const b = Object.assign({ dir, rad: radDeg * D2R, dist: S.targetDist + 0.3, dwell: S.buttonDwellMs, onSelect, hover: false, color: [0.12, 0.35, 0.75, 0.95] }, opts);
+  b.t = makeText([{ t: label, bold: true, size: opts.labelSize || 150 }], { w: 512, h: 512, bg: null });
+  scene.buttons.push(b); return b;
+}
+const COL = { tgt: [1.0, 0.55, 0.12, 1], tgtHover: [0.2, 0.9, 0.45, 1], idle: [0.55, 0.62, 0.78, 0.55], sky: [0.35, 0.5, 0.85, 0.28], hor: [0.55, 0.85, 1, 0.8], floor: [0.35, 0.5, 0.8, 0.55], ret: [1, 1, 1, 0.95], prog: [0.2, 0.95, 0.5, 1] };
+function drawScene(PV) {
+  gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+  drawColor(MESH.sky, M4I, COL.sky, PV); drawColor(MESH.horizon, M4I, COL.hor, PV); drawColor(MESH.floor, M4I, COL.floor, PV, true);
+  const R = scene.ring;
+  if (R) for (let i = 0; i < R.dirs.length; i++) {
+    const r = R.D * Math.tan(R.W / 2 * D2R), M = m4Billboard(R.dirs[i], R.D, r, r);
+    if (i === R.cur) drawColor(MESH.disc, M, R.hover ? COL.tgtHover : COL.tgt, PV);
+    else drawColor(MESH.ring, M, COL.idle, PV);
+  }
+  for (const b of scene.buttons) {
+    const r = b.dist * Math.tan(b.rad), c = b.hover ? [0.2, 0.75, 0.45, 1] : b.color;
+    drawColor(MESH.disc, m4Billboard(b.dir, b.dist, r, r), c, PV);
+    drawTex(b.t.tex, m4Billboard(b.dir, b.dist - 0.01, 1.6 * r, 1.6 * r), PV);
+  }
+  gl.depthMask(false);
+  for (const p of scene.panels) drawTex(p.t.tex, m4Billboard(p.dir, p.dist, p.w, p.w / p.t.aspect), PV);
+  const H = m4QuatPos(head.q, [0, 0, 0]);
+  for (const p of scene.hud) drawTex(p.t.tex, m4Mul(H, m4Mul(m4T(...p.local), m4S(p.w, p.w / p.t.aspect, 1))), PV);
+  gl.disable(gl.DEPTH_TEST);
+  if (scene.cross) drawColor(MESH.cross, m4Mul(H, m4Mul(m4T(0, 0, -50), m4S(3, 3, 1))), [1, 0.9, 0.2, 1], PV);
+  // head-locked reticle at the target distance (same depth as targets → no double image)
+  const D = S.targetDist, rr = D * Math.tan(0.5 * D2R);
+  drawColor(MESH.ringThin, m4Mul(H, m4Mul(m4T(0, 0, -D), m4S(rr, rr, 1))), COL.ret, PV);
+  const prog = Math.max(ui.btnProgress, ui.ringProgress);
+  if (prog > 0.01) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, arcBuf); const v = annulus(0.78, 1, 0, Math.min(1, prog));
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(v), gl.DYNAMIC_DRAW);
+    const ra = D * Math.tan(1.3 * D2R);
+    drawColor({ b: arcBuf, n: v.length / 3, mode: gl.TRIANGLE_STRIP }, m4Mul(H, m4Mul(m4T(0, 0, -D), m4S(ra, ra, 1))), COL.prog, PV);
+  }
+}
+function render() {
+  const W = cv.width, Hh = cv.height, n = 0.05, f = 200, t = n * Math.tan(S.fovV * D2R / 2);
+  gl.depthMask(true); gl.disable(gl.SCISSOR_TEST); gl.viewport(0, 0, W, Hh); gl.clearColor(0.03, 0.045, 0.09, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  const rot = m4QuatPos(qConj(head.q), [0, 0, 0]);
+  const eye = (x, w, P, ex) => {
+    gl.enable(gl.SCISSOR_TEST); gl.viewport(x, 0, w, Hh); gl.scissor(x, 0, w, Hh); gl.depthMask(true);
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT); drawScene(m4Mul(P, m4Mul(m4T(-ex, 0, 0), rot)));
+  };
+  if (ui.mono) { const a = W / Hh; eye(0, W, m4Frustum(-t * a, t * a, -t, t, n, f), 0); return; }
+  // Off-axis (asymmetric) frusta: each eye's optical centre is drawn at its lens centre, ±lensSep/2 from screen centre.
+  const half = Math.floor(W / 2), pxmm = W / S.screenWidthMm, ls = Math.min(S.lensSepMm * pxmm, W * 0.98), k = 2 * t / Hh;
+  const xL = half - ls / 2, xR = ls / 2, ipd = S.ipdMm / 1000;
+  eye(0, half, m4Frustum(-xL * k, (half - xL) * k, -t, t, n, f), -ipd / 2);
+  eye(half, W - half, m4Frustum(-xR * k, (W - half - xR) * k, -t, t, n, f), +ipd / 2);
+}
+function resize() {
+  const pr = Math.min(window.devicePixelRatio || 1, +S.renderScale || 1.5);
+  cv.width = Math.round(window.innerWidth * pr); cv.height = Math.round(window.innerHeight * pr);
+  document.getElementById('rot').style.display = (running && window.innerHeight > window.innerWidth && !usingMouse()) ? 'flex' : 'none';
+}
+
+/* ---------------- 7. Gaze (dwell) interaction & task runner ---------------- */
+const gaze = { btn: null, t0: 0, cool: 0 };
+function gazeUpdate(now) {
+  let hov = null;
+  for (const b of scene.buttons) { b.hover = vangle(head.f, b.dir) <= b.rad; if (b.hover && !hov) hov = b; }
+  if (hov !== gaze.btn) { gaze.btn = hov; gaze.t0 = now; }
+  ui.btnProgress = 0;
+  if (hov && now > gaze.cool) {
+    const p = (now - gaze.t0) / hov.dwell; ui.btnProgress = Math.min(1, p);
+    if (p >= 1) { gaze.t0 = now; gaze.cool = now + 350; ui.btnProgress = 0; beep(880, 0.07); hov.onSelect(); }
+  } else if (hov) gaze.t0 = now;
+}
+let task = null;
+function runTask(update) { return new Promise((res, rej) => { task = { update, res, rej }; }); }
+function finishTask(v) { const t = task; task = null; if (t) t.res(v); }
+function abortTask() { const t = task; task = null; if (t) t.rej(new Error('abort')); }
+function wait(ms, onTick) { let t0 = null; return runTask(now => { if (t0 === null) t0 = now; if (onTick) onTick(now - t0); if (now - t0 >= ms) finishTask(); }); }
+
+/* ---------------- Audio cues ---------------- */
+let actx = null;
+function initAudio() { try { actx = actx || new (window.AudioContext || window.webkitAudioContext)(); actx.resume(); } catch (e) {} }
+function beep(f = 880, d = 0.08, v = 0.18) {
+  if (!actx) return;
+  try { const o = actx.createOscillator(), g = actx.createGain(), t = actx.currentTime; o.frequency.value = f; g.gain.setValueAtTime(v, t); g.gain.exponentialRampToValueAtTime(0.0001, t + d); o.connect(g).connect(actx.destination); o.start(t); o.stop(t + d + 0.03); } catch (e) {}
+}
+
+/* ---------------- 8. Sessions ---------------- */
+let running = false, sess = null, lastFrame = 0, wakeLock = null;
+const fstats = { dts: [], ages: [] };
+const motionLog = { on: false, last: 0, ctx: null };
+function resetFrameStats() { fstats.dts = []; fstats.ages = []; imu.compAcc = 0; imu.compRej = 0; }
+function frame(now) {
+  if (!running) return;
+  requestAnimationFrame(frame);
+  const dt = lastFrame ? now - lastFrame : 16.7; lastFrame = now;
+  head.q = activeCamQuat() || [0, 0, 0, 1]; head.f = qRot(head.q, [0, 0, -1]);
+  if (fstats.dts.length < 20000) { fstats.dts.push(dt); fstats.ages.push(sampleAge(now)); }
+  gazeUpdate(now);
+  ui.ringProgress = 0;
+  if (task) task.update(now);
+  if (motionLog.on && now - motionLog.last >= 100) {
+    motionLog.last = now; const e = eulerYXZ(head.q), c = motionLog.ctx;
+    DATA.motion.push({ session_id: sess.id, participant: S.participant, block: c.block, mode: c.mode, ring: c.ring, practice: c.practice, trial_k: c.k(), target_idx: c.tgt(), t_ms: Math.round(now - sess.t0), yaw_deg: e.yaw, pitch_deg: e.pitch, roll_deg: e.roll });
+  }
+  render();
+}
+function modeOrder(pid) { const n = (parseInt(String(pid).replace(/\D/g, ''), 10) || 1) - 1; return [0, 1, 2].map(i => MODES[(i + n) % 3]); }
+async function prompt(lines, btn, opts = {}) {
+  clearScene(); recenterAll();
+  addPanel(dirYP(0, btn ? 15 : 3), 2.6, 1.9, lines);
+  if (!btn) return wait(opts.timeoutMs || 3000, opts.onTick);
+  addButton(dirYP(0, -3), 4.5, btn, () => { if (opts.reinit) reinitTilt(); recenterAll(); finishTask(); }, { labelSize: 120 });
+  return runTask(() => {});
+}
+async function headPrompt(lines, ms, countdown) {
+  clearScene(); const p = addHud(lines, [0, 0.05, -2.4], 1.9); let lastS = -1;
+  return wait(ms, el => {
+    const s = Math.ceil((ms - el) / 1000);
+    if (countdown && s !== lastS) { lastS = s; if (s <= 3 && s > 0) beep(660, 0.08); updateText(p.t, [...lines.slice(0, -1), `Starting in ${s} s`]); }
+  });
+}
+async function askScale(title, values, lo, hi) {
+  clearScene(); recenterAll();
+  addPanel(dirYP(0, 17), 2.6, 1.9, [{ t: title, bold: true, size: 60 }, 'Look at a number and hold']);
+  const n = values.length, sp = 10;
+  return new Promise((res, rej) => {
+    values.forEach((v, i) => addButton(dirYP(((n - 1) / 2 - i) * sp, 0), 3.8, String(v), () => finishTask(v), { labelSize: 170 }));
+    addPanel(dirYP(((n - 1) / 2) * sp, -9), 2.6, 0.75, [lo], { w: 512, h: 160, size: 48 });
+    addPanel(dirYP(-((n - 1) / 2) * sp, -9), 2.6, 0.75, [hi], { w: 512, h: 160, size: 48 });
+    runTask(() => {}).then(res, rej);
+  });
+}
+function runRing(A, W, ctx) {
+  const N = Math.max(3, (+S.nTargets | 1)), step = Math.floor(N / 2) + 1, D = +S.targetDist, h = A / 2 * D2R;
+  const dirs = []; for (let i = 0; i < N; i++) { const ph = Math.PI / 2 - 2 * Math.PI * i / N; dirs.push(vnorm([Math.sin(h) * Math.cos(ph), Math.sin(h) * Math.sin(ph), -Math.cos(h)])); }
+  const seq = []; for (let k = 0; k <= N; k++) seq.push((k * step) % N);
+  clearScene(); scene.ring = { dirs, W, D, cur: seq[0], hover: false };
+  let k = 0, tStart = performance.now(), tFirst = null, tDwell = null, inside = false, re = 0, samples = [], prev = head.f.slice();
+  motionLog.ctx = { ...ctx, ring: ctx.ring, k: () => k, tgt: () => seq[Math.min(k, N)] }; motionLog.on = true;
+  const record = (now, timeout) => {
+    const to = dirs[seq[k]], Aact = vangle(prev, to) * R2D, ID = Math.log2(Aact / W + 1);
+    let jit = NaN, err = NaN;
+    if (!timeout && samples.length) {
+      const m = vnorm(samples.reduce((s, v) => [s[0] + v[0], s[1] + v[1], s[2] + v[2]], [0, 0, 0]));
+      jit = Math.sqrt(mean(samples.map(v => (vangle(v, m) * R2D) ** 2))); err = vangle(m, to) * R2D;
+    }
+    DATA.trials.push({
+      session_id: sess.id, participant: S.participant, block: ctx.block, mode: ctx.mode, tracking_source: usingMouse() ? 'mouse' : imu.source,
+      practice: ctx.practice, ring: ctx.ring, A_nom_deg: A, W_deg: W, trial_k: k, measured: k >= 1 ? 1 : 0, to_idx: seq[k],
+      A_actual_deg: Aact, ID_bits: ID, timeout: timeout ? 1 : 0,
+      mt_point_ms: timeout ? NaN : tDwell - tStart, first_entry_ms: tFirst === null ? NaN : tFirst - tStart,
+      total_ms: now - tStart, reentries: re, dwell_jitter_deg: jit, endpoint_err_deg: err, t_ms: Math.round(now - sess.t0)
+    });
+  };
+  const next = now => {
+    prev = dirs[seq[k]]; k++;
+    if (k > N) { scene.ring = null; motionLog.on = false; finishTask(); return; }
+    scene.ring.cur = seq[k]; tStart = now; tFirst = null; tDwell = null; inside = false; re = 0; samples = [];
+  };
+  return runTask(now => {
+    const tgt = dirs[seq[k]], isIn = vangle(head.f, tgt) * R2D <= W / 2;
+    if (isIn && !inside) { inside = true; if (tFirst === null) tFirst = now; tDwell = now; samples = []; }
+    else if (!isIn && inside) { inside = false; re++; tDwell = null; }
+    scene.ring.hover = isIn;
+    if (inside) {
+      samples.push(head.f.slice()); const p = (now - tDwell) / S.dwellMs; ui.ringProgress = Math.min(1, p);
+      if (p >= 1) { record(now, false); beep(1046, 0.05); next(now); return; }
+    }
+    if (now - tStart > S.timeoutMs) { record(now, true); beep(220, 0.15); next(now); }
+  });
+}
+function blockStats(ctx, t0) {
+  const now = performance.now(), dur = (now - t0) / 1000, fps = fstats.dts.filter(d => d > 0).map(d => 1000 / d);
+  DATA.blocks.push({
+    session_id: sess.id, participant: S.participant, block: ctx.block, mode: ctx.mode, tracking_source: usingMouse() ? 'mouse' : imu.source,
+    duration_s: dur, frames: fstats.dts.length, mean_fps: 1000 / mean(fstats.dts), fps_p5: pct(fps, 5),
+    sample_age_mean_ms: mean(fstats.ages), sample_age_p95_ms: pct(fstats.ages, 95),
+    imu_rate_hz: imu.gyroN / ((now - imu.t0) / 1000), fused_rate_hz: imu.fusedN / ((now - imu.t0) / 1000),
+    comp_accel_accept_pct: 100 * imu.compAcc / Math.max(1, imu.compAcc + imu.compRej)
+  });
+}
+async function calibrate() {
+  if (usingMouse()) return;
+  clearScene(); const p = addHud([{ t: 'Calibrating gyroscope', bold: true, size: 60 }, 'Hold still or rest the headset on a table', '(about 2 seconds)'], [0, 0.05, -2.4], 1.9);
+  calib.active = true; calib.done = false; calib.buf = [];
+  let t0 = null;
+  await runTask(now => {
+    if (t0 === null) t0 = now;
+    if (calib.done) finishTask();
+    else if (now - t0 > 15000 && !p.warned) { p.warned = true; updateText(p.t, ['Still waiting…', 'Keep the headset completely still']); }
+  });
+  detectFusedConvention(); reinitTilt(); recenterAll(); beep(1320, 0.12);
+  sess.bias_dps = bias.map(v => v * R2D);
+}
+function newSession(kind) {
+  sess = { id: new Date().toISOString().replace(/[:.]/g, '-'), kind, t0: performance.now() };
+  DATA.sessions.push({ session_id: sess.id, participant: S.participant, kind, start_iso: new Date().toISOString(), user_agent: navigator.userAgent, screen_css_px: `${window.screen.width}x${window.screen.height}`, dpr: window.devicePixelRatio, settings: JSON.stringify(Object.fromEntries(PARAMS.map(p => [p[0], S[p[0]]]))) });
+}
+function closeSession(extra = {}) {
+  const r = DATA.sessions.find(s => s.session_id === sess.id);
+  if (r) Object.assign(r, { gyro_source: usingMouse() ? 'mouse' : imu.source, fused_source: imu.fusedSource, fused_inverted: imu.fusedInvert ? 1 : 0,
+    fused_conv_check: imu.fusedConv ? `${imu.fusedConv.a1.toFixed(1)}/${imu.fusedConv.a2.toFixed(1)}` : '', gyro_bias_dps: (sess.bias_dps || [0, 0, 0]).map(v => v.toFixed(3)).join(' '),
+    imu_rate_hz: (imu.gyroN / ((performance.now() - imu.t0) / 1000)).toFixed(1), end_iso: new Date().toISOString(), ...extra });
+  saveData();
+}
+async function runFitts() {
+  await calibrate();
+  const order = modeOrder(S.participant), amps = parseList(S.ampsDeg), widths = parseList(S.widthsDeg);
+  await prompt([{ t: 'SteadyHead VR', bold: true, size: 66 }, 'Look at the orange target and hold', 'until the green ring fills. Be quick and accurate.', `${order.length} blocks · 2 short questions after each`], 'START');
+  for (let b = 0; b < order.length; b++) {
+    const m = order[b], ctx = { block: b + 1, mode: m };
+    if (m === 'FUSED' && !usingMouse() && !imu.fusedRaw) { await prompt(['Built-in fusion is not available', 'on this phone — block skipped'], 'NEXT'); continue; }
+    curMode = m;
+    await prompt([{ t: `Block ${b + 1} of ${order.length}`, bold: true, size: 66 }, 'Look at START to begin', +S.practice ? 'The first ring is practice' : ''], 'START', { reinit: true });
+    resetFrameStats(); const tb = performance.now();
+    if (+S.practice) { await runRing(30, Math.max(...widths), { ...ctx, practice: 1, ring: 0 }); await wait(500); }
+    const conds = shuffle(amps.flatMap(A => widths.map(W => ({ A, W }))));
+    for (let r = 0; r < conds.length; r++) { await runRing(conds[r].A, conds[r].W, { ...ctx, practice: 0, ring: r + 1 }); await wait(500); }
+    blockStats(ctx, tb);
+    const st = await askScale('How stable did the world feel?', [1, 2, 3, 4, 5, 6, 7], '1 = very unstable', '7 = rock solid');
+    const dz = await askScale('Any dizziness or discomfort?', [0, 1, 2, 3], '0 = none', '3 = severe');
+    DATA.questions.push({ session_id: sess.id, participant: S.participant, block: b + 1, mode: m, stability_1to7: st, discomfort_0to3: dz });
+    saveData();
+  }
+  closeSession();
+  await prompt([{ t: 'All done — thank you!', bold: true, size: 66 }, 'Please remove the headset.', 'Data saved on the phone.'], null, { timeoutMs: 1e9 });
+}
+function estSnapshot(uw) { const o = {}; for (const m of MODES) { const q = camQuat(m); if (q) { const e = eulerYXZ(q); o[m] = { q, yaw: uw[m](e.yaw), pitch: e.pitch, roll: e.roll }; } } return o; }
+function driftRow(test, t, phase, s) {
+  const r = { session_id: sess.id, participant: S.participant, test, t_s: t, phase };
+  for (const m of MODES) { const v = s[m]; r[`${m}_yaw`] = v ? v.yaw : NaN; r[`${m}_pitch`] = v ? v.pitch : NaN; r[`${m}_roll`] = v ? v.roll : NaN; }
+  return r;
+}
+async function runStatic() {
+  await calibrate();
+  await headPrompt([{ t: 'Static drift test', bold: true, size: 64 }, 'Rest the headset on a table, lenses facing you.', 'Do not touch it.', ''], 10000, true);
+  reinitTilt(); recenterAll(); curMode = 'COMP';
+  const uw = Object.fromEntries(MODES.map(m => [m, unwrapper()])), rows = [];
+  clearScene(); const p = addHud(['Static drift test running…'], [0, 0.05, -2.4], 1.9);
+  let t0 = null, last = -1e9, lastSec = -1; beep(990, 0.25);
+  await runTask(now => {
+    if (t0 === null) t0 = now; const el = now - t0;
+    if (now - last >= 50) { last = now; rows.push(driftRow('static', el / 1000, 'still', estSnapshot(uw))); }
+    const s = Math.floor(el / 1000); if (s !== lastSec) { lastSec = s; updateText(p.t, ['Static drift test running…', `${Math.max(0, S.staticSec - s)} s left — do not touch`]); }
+    if (el >= S.staticSec * 1000) finishTask();
+  });
+  beep(990, 0.1); setTimeout(() => beep(1320, 0.2), 180);
+  DATA.drift.push(...rows);
+  const res = [];
+  for (const m of MODES) {
+    const t = rows.map(r => r.t_s), out = { session_id: sess.id, participant: S.participant, test: 'static', estimator: m };
+    for (const ax of ['yaw', 'pitch', 'roll']) {
+      const y = rows.map(r => r[`${m}_${ax}`]); if (y.some(v => !isFinite(v))) { out[`${ax}_slope_deg_per_min`] = NaN; continue; }
+      const L = linreg(t, y); out[`${ax}_slope_deg_per_min`] = L.b * 60; out[`${ax}_net_deg`] = y[y.length - 1] - y[0]; out[`${ax}_jitter_sd_deg`] = L.sd;
+    }
+    res.push(out);
+  }
+  DATA.tests.push(...res); closeSession();
+  clearScene(); addHud([{ t: 'Static drift result (deg/min)', bold: true, size: 56 }, ...res.map(r => `${r.estimator}: yaw ${fmt(r.yaw_slope_deg_per_min, 2)}  pitch ${fmt(r.pitch_slope_deg_per_min, 2)}  roll ${fmt(r.roll_slope_deg_per_min, 2)}`), 'Saved. Tap ✕ to exit.'], [0, 0.05, -2.4], 1.9);
+  await runTask(() => {});
+}
+async function runReturn() {
+  await calibrate();
+  await headPrompt([{ t: 'Return-to-start test', bold: true, size: 64 }, 'Hold the headset lined up with a mark on the table.', 'Keep it still until the beep.', ''], 8000, true);
+  reinitTilt(); recenterAll(); curMode = 'COMP';
+  const uw = Object.fromEntries(MODES.map(m => [m, unwrapper()])), rows = [];
+  const B = 2, Rr = +S.returnRotateSec, Hh = +S.returnHoldSec, T = B + Rr + Hh;
+  clearScene(); const p = addHud(['Return-to-start test'], [0, 0.05, -2.4], 1.9);
+  let t0 = null, last = -1e9, ph = '', qStart = null, qEnd = null;
+  await runTask(now => {
+    if (t0 === null) t0 = now; const el = (now - t0) / 1000;
+    const phase = el < B ? 'baseline' : el < B + Rr ? 'rotate' : 'hold';
+    if (phase !== ph) {
+      ph = phase;
+      if (phase === 'rotate') { beep(990, 0.4); qStart = estSnapshot(uw); updateText(p.t, ['ROTATE the headset freely', `(turn, tilt, roll for ${Rr} s)`]); }
+      if (phase === 'hold') { beep(660, 0.12); setTimeout(() => beep(660, 0.12), 200); updateText(p.t, ['RETURN to the mark and hold still', `(${Hh} s)`]); }
+    }
+    if (now - last >= 50) { last = now; rows.push(driftRow('return', el, phase, estSnapshot(uw))); }
+    if (el >= T) { qEnd = estSnapshot(uw); finishTask(); }
+  });
+  beep(1320, 0.3);
+  DATA.drift.push(...rows);
+  const res = [];
+  for (const m of MODES) {
+    const out = { session_id: sess.id, participant: S.participant, test: 'return', estimator: m };
+    const base = rows.filter(r => r.phase === 'baseline'), fin = rows.filter(r => r.phase === 'hold' && r.t_s >= T - 3);
+    for (const ax of ['yaw', 'pitch', 'roll']) out[`${ax}_error_deg`] = mean(fin.map(r => r[`${m}_${ax}`])) - mean(base.map(r => r[`${m}_${ax}`]));
+    out.total_error_deg = qStart && qEnd && qStart[m] && qEnd[m] ? qAngleBetween(qStart[m].q, qEnd[m].q) * R2D : NaN;
+    res.push(out);
+  }
+  DATA.tests.push(...res); closeSession();
+  clearScene(); addHud([{ t: 'Return-to-start error (deg)', bold: true, size: 56 }, ...res.map(r => `${r.estimator}: yaw ${fmt(r.yaw_error_deg, 2)}  pitch ${fmt(r.pitch_error_deg, 2)}  total ${fmt(r.total_error_deg, 2)}`), 'Saved. Tap ✕ to exit.'], [0, 0.05, -2.4], 1.9);
+  await runTask(() => {});
+}
+async function runExplore() {
+  await calibrate(); clearScene(); curMode = 'COMP'; resetFrameStats();
+  const h = 20 * D2R, dirs = []; for (let i = 0; i < 9; i++) { const ph = Math.PI / 2 - 2 * Math.PI * i / 9; dirs.push(vnorm([Math.sin(h) * Math.cos(ph), Math.sin(h) * Math.sin(ph), -Math.cos(h)])); }
+  const mk = () => {
+    clearScene(); scene.ring = { dirs, W: 6, D: +S.targetDist, cur: -1, hover: false };
+    addPanel(dirYP(0, 30), 2.8, 1.6, ['Look down to switch tracking mode'], { w: 1024, h: 200, size: 56 });
+    [['GYRO', 24], ['COMP', 8], ['FUSED', -8]].forEach(([m, y]) => addButton(dirYP(y, -32), 4.2, m, () => { curMode = m; }, { labelSize: 105 }));
+    addButton(dirYP(-24, -32), 4.2, '⟲', () => { recenterAll(); }, { labelSize: 220, color: [0.45, 0.3, 0.7, 0.95] });
+    return addHud(['…'], [0, -0.42, -2.2], 1.1, { w: 1024, h: 140, size: 50 });
+  };
+  const hud = mk(); let last = 0;
+  await runTask(now => {
+    if (now - last > 500) {
+      last = now; const fps = 1000 / mean(fstats.dts.slice(-60));
+      updateText(hud.t, [`Mode ${usingMouse() ? 'MOUSE' : curMode}  |  ${fps.toFixed(0)} fps  |  IMU ${(imu.gyroN / ((now - imu.t0) / 1000)).toFixed(0)} Hz`]);
+    }
+  });
+}
+async function runAlign() {
+  await calibrate(); clearScene(); scene.cross = true; curMode = imu.fusedRaw ? 'FUSED' : 'COMP';
+  const msg = () => [{ t: `Lens separation: ${(+S.lensSepMm).toFixed(1)} mm`, bold: true, size: 60 }, 'Adjust until the yellow cross looks single and relaxed.', 'Look at  −  or  +  and hold. SAVE stores the value.'];
+  const p = addPanel(dirYP(0, 18), 2.6, 1.9, msg());
+  const step = d => { S.lensSepMm = Math.round((+S.lensSepMm + d) * 10) / 10; updateText(p.t, msg()); };
+  addButton(dirYP(20, 0), 4.2, '−', () => step(-0.5), { dwell: 700, labelSize: 220 });
+  addButton(dirYP(-20, 0), 4.2, '+', () => step(+0.5), { dwell: 700, labelSize: 220 });
+  addButton(dirYP(0, -22), 4.2, 'SAVE', () => { saveSettings(); updateText(p.t, [...msg().slice(0, 1), 'Saved ✓']); }, { labelSize: 95 });
+  await runTask(() => {});
+}
+async function runSession(kind) {
+  newSession(kind);
+  try {
+    if (kind === 'fitts') await runFitts();
+    else if (kind === 'static') await runStatic();
+    else if (kind === 'return') await runReturn();
+    else if (kind === 'explore') await runExplore();
+    else if (kind === 'align') await runAlign();
+  } catch (e) { if (e.message !== 'abort') { console.error(e); alert('Error: ' + e.message); } }
+}
+
+/* ---------------- 9. Logging, CSV & analysis ---------------- */
+let DATA = { sessions: [], trials: [], questions: [], blocks: [], drift: [], tests: [], motion: [] };
+function loadData() { try { const d = JSON.parse(localStorage.getItem(LS_DATA) || 'null'); if (d) DATA = Object.assign(DATA, d); } catch (e) {} }
+function saveData() {
+  try { localStorage.setItem(LS_DATA, JSON.stringify(DATA)); }
+  catch (e) { try { const d = { ...DATA, motion: [] }; localStorage.setItem(LS_DATA, JSON.stringify(d)); } catch (e2) {} }
+}
+function fmt(v, d = 1) { return (typeof v === 'number' && isFinite(v)) ? v.toFixed(d) : '—'; }
+function csv(rows) {
+  if (!rows.length) return '';
+  const keys = [...new Set(rows.flatMap(r => Object.keys(r)))];
+  const cell = v => { if (typeof v === 'number') return isFinite(v) ? String(Math.round(v * 10000) / 10000) : ''; const s = v == null ? '' : String(v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; };
+  return keys.join(',') + '\n' + rows.map(r => keys.map(k => cell(r[k])).join(',')).join('\n') + '\n';
+}
+function summarize() {
+  const L = [], pad = (s, n) => String(s).padEnd(n);
+  const T = DATA.trials.filter(t => t.measured == 1 && t.practice == 0);
+  if (T.length) {
+    L.push('FITTS TASK — measured trials (practice & first selection of each ring excluded)');
+    L.push(pad('mode', 7) + pad('n', 5) + pad('timeout%', 10) + pad('MT(ms)', 9) + pad('TP(bit/s)', 11) + pad('re-entry', 10) + pad('jitter°', 9) + pad('endErr°', 9) + pad('a(ms)', 8) + pad('b(ms/bit)', 11) + 'R²');
+    for (const m of MODES) {
+      const tm = T.filter(t => t.mode === m); if (!tm.length) continue;
+      const ok = tm.filter(t => !t.timeout);
+      const cond = {}; // participant|A|W -> trials
+      for (const t of ok) (cond[`${t.participant}|${t.A_nom_deg}|${t.W_deg}`] = cond[`${t.participant}|${t.A_nom_deg}|${t.W_deg}`] || []).push(t);
+      const perP = {};
+      for (const [k, arr] of Object.entries(cond)) { const p = k.split('|')[0]; (perP[p] = perP[p] || []).push(mean(arr.map(t => t.ID_bits)) / (mean(arr.map(t => t.mt_point_ms)) / 1000)); }
+      const tp = mean(Object.values(perP).map(mean));
+      const pooled = {}; for (const t of ok) (pooled[`${t.A_nom_deg}|${t.W_deg}`] = pooled[`${t.A_nom_deg}|${t.W_deg}`] || []).push(t);
+      const xs = Object.values(pooled).map(a => mean(a.map(t => t.ID_bits))), ys = Object.values(pooled).map(a => mean(a.map(t => t.mt_point_ms)));
+      const reg = linreg(xs, ys);
+      L.push(pad(m, 7) + pad(tm.length, 5) + pad(fmt(100 * (tm.length - ok.length) / tm.length), 10) + pad(fmt(mean(ok.map(t => t.mt_point_ms)), 0), 9) + pad(fmt(tp, 2), 11) +
+        pad(fmt(mean(ok.map(t => t.reentries)), 2), 10) + pad(fmt(mean(ok.map(t => t.dwell_jitter_deg)), 2), 9) + pad(fmt(mean(ok.map(t => t.endpoint_err_deg)), 2), 9) + pad(fmt(reg.a, 0), 8) + pad(fmt(reg.b, 0), 11) + fmt(reg.r2, 3));
+    }
+    const P = [...new Set(T.map(t => t.participant))]; L.push(`participants: ${P.length} (${P.join(', ')})`);
+  }
+  if (DATA.questions.length) {
+    L.push('', 'QUESTIONNAIRE (mean)', pad('mode', 7) + pad('n', 5) + pad('stability 1-7', 15) + 'discomfort 0-3');
+    for (const m of MODES) { const q = DATA.questions.filter(x => x.mode === m); if (q.length) L.push(pad(m, 7) + pad(q.length, 5) + pad(fmt(mean(q.map(x => +x.stability_1to7)), 2), 15) + fmt(mean(q.map(x => +x.discomfort_0to3)), 2)); }
+  }
+  if (DATA.blocks.length) {
+    L.push('', 'PERFORMANCE (per block, mean)', pad('mode', 7) + pad('fps', 7) + pad('fps p5', 8) + pad('age(ms)', 9) + pad('age p95', 9) + pad('IMU Hz', 8) + pad('fused Hz', 10) + 'accel accept %');
+    for (const m of MODES) { const b = DATA.blocks.filter(x => x.mode === m); if (b.length) L.push(pad(m, 7) + pad(fmt(mean(b.map(x => x.mean_fps))), 7) + pad(fmt(mean(b.map(x => x.fps_p5))), 8) + pad(fmt(mean(b.map(x => x.sample_age_mean_ms))), 9) + pad(fmt(mean(b.map(x => x.sample_age_p95_ms))), 9) + pad(fmt(mean(b.map(x => x.imu_rate_hz))), 8) + pad(fmt(mean(b.map(x => x.fused_rate_hz))), 10) + fmt(mean(b.map(x => x.comp_accel_accept_pct)))); }
+  }
+  const st = DATA.tests.filter(t => t.test === 'static');
+  if (st.length) {
+    L.push('', `STATIC DRIFT (${st.length / 3} run(s), mean)`, pad('est', 7) + pad('yaw°/min', 10) + pad('pitch°/min', 12) + pad('roll°/min', 11) + 'yaw jitter°');
+    for (const m of MODES) { const r = st.filter(x => x.estimator === m); if (r.length) L.push(pad(m, 7) + pad(fmt(mean(r.map(x => x.yaw_slope_deg_per_min)), 3), 10) + pad(fmt(mean(r.map(x => x.pitch_slope_deg_per_min)), 3), 12) + pad(fmt(mean(r.map(x => x.roll_slope_deg_per_min)), 3), 11) + fmt(mean(r.map(x => x.yaw_jitter_sd_deg)), 3)); }
+  }
+  const rt = DATA.tests.filter(t => t.test === 'return');
+  if (rt.length) {
+    L.push('', `RETURN-TO-START (${rt.length / 3} run(s), mean)`, pad('est', 7) + pad('yaw err°', 10) + pad('pitch err°', 12) + pad('roll err°', 11) + 'total°');
+    for (const m of MODES) { const r = rt.filter(x => x.estimator === m); if (r.length) L.push(pad(m, 7) + pad(fmt(mean(r.map(x => x.yaw_error_deg)), 2), 10) + pad(fmt(mean(r.map(x => x.pitch_error_deg)), 2), 12) + pad(fmt(mean(r.map(x => x.roll_error_deg)), 2), 11) + fmt(mean(r.map(x => x.total_error_deg)), 2)); }
+  }
+  if (DATA.sessions.length) L.push('', `sessions stored: ${DATA.sessions.length} · trials: ${DATA.trials.length} · motion samples: ${DATA.motion.length}`);
+  return L.length ? L.join('\n') : 'No data yet.';
+}
+function csvFiles() {
+  const f = [['steadyhead_sessions.csv', DATA.sessions], ['steadyhead_trials.csv', DATA.trials], ['steadyhead_questions.csv', DATA.questions], ['steadyhead_blocks.csv', DATA.blocks],
+    ['steadyhead_tests.csv', DATA.tests], ['steadyhead_drift.csv', DATA.drift], ['steadyhead_motion.csv', DATA.motion]].filter(([, r]) => r.length).map(([n, r]) => [n, csv(r), 'text/csv']);
+  f.push(['steadyhead_summary.txt', summarize(), 'text/plain']);
+  return f;
+}
+
+/* ---------------- 10. Menu, VR entry/exit, boot ---------------- */
+const $ = id => document.getElementById(id);
+function buildParams() {
+  const box = $('params'); box.innerHTML = '';
+  const groups = [...new Set(PARAMS.map(p => p[4]))];
+  for (const g of groups) {
+    const fs = document.createElement('fieldset'); fs.innerHTML = `<legend>${g}</legend>`;
+    for (const [k, label, , unit] of PARAMS.filter(p => p[4] === g)) {
+      const l = document.createElement('label'); l.innerHTML = `<span>${label}<span class="u">${unit !== '-' ? '(' + unit + ')' : ''}</span></span>`;
+      const i = document.createElement('input'); i.id = 'p_' + k; i.value = S[k]; i.inputMode = 'decimal';
+      i.addEventListener('change', readSettings); l.appendChild(i); fs.appendChild(l);
+    }
+    box.appendChild(fs);
+  }
+}
+function readSettings() {
+  S.participant = $('participant').value.trim() || 'P1'; S.session = $('session').value;
+  for (const [k, , d] of PARAMS) { const v = $('p_' + k).value.trim(); S[k] = typeof d === 'number' ? (isFinite(+v) && v !== '' ? +v : d) : v; }
+  if (S.nTargets % 2 === 0) S.nTargets += 1;
+  saveSettings(); updateOrderInfo();
+}
+function updateOrderInfo() {
+  const o = modeOrder($('participant').value || 'P1');
+  $('orderInfo').textContent = $('session').value === 'fitts' ? `Mode order for ${$('participant').value || 'P1'} (cyclic Latin square, hidden from participant): ${o.join(' → ')}` : '';
+}
+function refreshSummary() { $('summary').textContent = summarize(); }
+function envStatus() {
+  const s = [];
+  s.push(window.isSecureContext ? '<span class="ok">Secure context ✓</span>' : '<span class="bad">Not a secure context — motion sensors are blocked. Open over https:// (e.g. GitHub Pages) or http://localhost.</span>');
+  s.push(('Gyroscope' in window ? 'Gyroscope API ✓' : 'Gyroscope API ✗') + ' · ' + ('RelativeOrientationSensor' in window ? 'RelativeOrientationSensor ✓' : 'RelativeOrientationSensor ✗') + ' · ' + ('DeviceMotionEvent' in window ? 'DeviceMotion ✓' : 'DeviceMotion ✗'));
+  s.push(gl ? 'WebGL ✓' : '<span class="bad">WebGL not available</span>');
+  $('envStatus').innerHTML = s.join('<br>');
+}
+async function enterVR() {
+  readSettings(); initAudio();
+  $('menu').style.display = 'none'; cv.style.display = 'block'; $('exitBtn').style.display = 'block';
+  try { if (typeof DeviceMotionEvent !== 'undefined' && DeviceMotionEvent.requestPermission) await DeviceMotionEvent.requestPermission(); } catch (e) {}
+  try { await document.documentElement.requestFullscreen({ navigationUI: 'hide' }); } catch (e) {}
+  try { await screen.orientation.lock('landscape'); } catch (e) {}
+  try { wakeLock = await navigator.wakeLock.request('screen'); } catch (e) {}
+  startSensors(); running = true; lastFrame = 0; ui.mono = false; resize(); clearScene();
+  addHud(['Starting sensors…'], [0, 0, -2.4], 1.4); requestAnimationFrame(frame);
+  await new Promise(r => setTimeout(r, 1500));
+  if (!running) return;
+  if (imu.gyroN === 0) { imu.source = 'mouse'; mouse.yaw = 0; mouse.pitch = 0; resize(); }
+  runSession(S.session);
+}
+async function exitVR() {
+  running = false; abortTask(); motionLog.on = false; stopSensors();
+  try { if (document.fullscreenElement) await document.exitFullscreen(); } catch (e) {}
+  try { screen.orientation.unlock(); } catch (e) {}
+  try { if (wakeLock) await wakeLock.release(); } catch (e) {}
+  wakeLock = null; clearScene();
+  cv.style.display = 'none'; $('exitBtn').style.display = 'none'; $('rot').style.display = 'none'; $('menu').style.display = 'block';
+  saveData(); refreshSummary();
+}
+function setupInput() {
+  let down = null, moved = false;
+  cv.addEventListener('pointerdown', e => { down = [e.clientX, e.clientY]; moved = false; cv.setPointerCapture(e.pointerId); });
+  cv.addEventListener('pointermove', e => {
+    if (!down) return; const dx = e.clientX - down[0], dy = e.clientY - down[1];
+    if (Math.abs(dx) + Math.abs(dy) > 3) moved = true;
+    if (usingMouse()) { mouse.yaw -= dx * 0.2; mouse.pitch = Math.max(-85, Math.min(85, mouse.pitch - dy * 0.2)); }
+    down = [e.clientX, e.clientY];
+  });
+  cv.addEventListener('pointerup', () => { if (down && !moved && !usingMouse()) { recenterAll(); beep(700, 0.06); } down = null; });
+  window.addEventListener('keydown', e => {
+    if (!running) return;
+    const k = e.key.toLowerCase();
+    if (k === 'm') ui.mono = !ui.mono;
+    else if (k === 'r') recenterAll();
+    else if (k === 'escape') exitVR();
+    else if ('123'.includes(k) && S.session === 'explore') curMode = MODES[+k - 1];
+    else if (k === 'arrowleft') mouse.yaw += 2; else if (k === 'arrowright') mouse.yaw -= 2;
+    else if (k === 'arrowup') mouse.pitch += 2; else if (k === 'arrowdown') mouse.pitch -= 2;
+  });
+  window.addEventListener('resize', resize);
+}
+async function shareCSVs() {
+  const files = csvFiles().map(([n, c, t]) => new File([c], n, { type: t }));
+  try { if (navigator.canShare && navigator.canShare({ files })) { await navigator.share({ files, title: 'SteadyHead VR data' }); return; } } catch (e) { if (e.name === 'AbortError') return; }
+  downloadCSVs();
+}
+function downloadCSVs() {
+  csvFiles().forEach(([n, c, t], i) => setTimeout(() => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([c], { type: t })); a.download = n; document.body.appendChild(a); a.click(); a.remove();
+  }, i * 450));
+}
+function boot() {
+  loadSettings(); loadData();
+  $('participant').value = S.participant; $('session').value = S.session;
+  buildParams(); envStatus(); updateOrderInfo(); refreshSummary();
+  $('participant').addEventListener('input', updateOrderInfo); $('session').addEventListener('change', () => { readSettings(); });
+  $('enterBtn').addEventListener('click', enterVR); $('exitBtn').addEventListener('click', exitVR);
+  $('resetBtn').addEventListener('click', () => { for (const p of PARAMS) S[p[0]] = p[2]; saveSettings(); buildParams(); });
+  $('shareBtn').addEventListener('click', shareCSVs); $('dlBtn').addEventListener('click', downloadCSVs);
+  $('copyBtn').addEventListener('click', async () => { try { await navigator.clipboard.writeText(summarize()); $('copyBtn').textContent = 'Copied ✓'; } catch (e) {} });
+  $('clearBtn').addEventListener('click', () => { if (confirm('Delete ALL stored sessions and results on this phone?')) { DATA = { sessions: [], trials: [], questions: [], blocks: [], drift: [], tests: [], motion: [] }; saveData(); refreshSummary(); } });
+  if (gl) initGL(); setupInput();
+}
+// Debug / test hooks (used for automated testing on a PC)
+window.SH = {
+  S, imu, est, mouse, scene, head, MODES, get DATA() { return DATA; }, get curMode() { return curMode; },
+  imuStep, tiltFromAcc, camQuat, recenterAll, reinitTilt, setScreenAngle: a => { screenAngleOverride = a; }, setFused: q => { imu.fusedRaw = q; }, qRot, qConj, eulerYXZ, summarize, csvFiles, setBias: b => { bias = b; },
+  lookAt(dir) { const y0 = eulerYXZ(yawOff.MOUSE).yaw; mouse.yaw = Math.atan2(-dir[0], -dir[2]) * R2D - y0; mouse.pitch = Math.asin(Math.max(-1, Math.min(1, dir[1]))) * R2D; },
+};
+boot();
+</script>
+</body>
+</html>
